@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+FZF_BIN="${FZF_BIN:-fzf}"
+MPV_BIN="${MPV_BIN:-mpv}"
+MPV_ARGS="${MPV_ARGS:-}"
+STATE_ROOT="${TMPDIR:-/tmp}/iptuiv"
+PID_FILE="$STATE_ROOT/mpv.pid"
+LOG_FILE="$STATE_ROOT/mpv.log"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  iptuiv <playlist.m3u8>
+  iptuiv -                # read playlist from stdin
+  iptuiv list <playlist>  # print parsed channels
+
+Environment:
+  FZF_BIN  Override the fzf binary (default: fzf)
+  MPV_BIN  Override the mpv binary (default: mpv)
+  MPV_ARGS Extra arguments passed to mpv
+EOF
+}
+
+die() {
+  printf 'iptuiv: %s\n' "$*" >&2
+  exit 1
+}
+
+ensure_deps() {
+  command -v "$FZF_BIN" >/dev/null 2>&1 || die "missing dependency: $FZF_BIN"
+  command -v "$MPV_BIN" >/dev/null 2>&1 || die "missing dependency: $MPV_BIN"
+  command -v awk >/dev/null 2>&1 || die "missing dependency: awk"
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_ROOT"
+}
+
+build_entries() {
+  local source="${1:-}"
+
+  [ -n "$source" ] || die "missing playlist path"
+
+  awk '
+    function trim(text) {
+      sub(/^[[:space:]]+/, "", text)
+      sub(/[[:space:]]+$/, "", text)
+      return text
+    }
+
+    {
+      sub(/\r$/, "", $0)
+      if (NR == 1) {
+        sub(/^\xef\xbb\xbf/, "", $0)
+      }
+    }
+
+    BEGIN {
+      group = "Ungrouped"
+      name = ""
+    }
+
+    /^#EXTINF:/ {
+      name = $0
+      sub(/^[^,]*,/, "", name)
+      gsub(/\t/, " ", name)
+      name = trim(name)
+      next
+    }
+
+    /^#EXTGRP:/ {
+      group = $0
+      sub(/^#EXTGRP:/, "", group)
+      gsub(/\t/, " ", group)
+      group = trim(group)
+      if (group == "") {
+        group = "Ungrouped"
+      }
+      next
+    }
+
+    /^#/ || /^[[:space:]]*$/ {
+      next
+    }
+
+    name != "" {
+      url = trim($0)
+      printf "%s  [%s]\t%s\n", name, group, url
+      name = ""
+      group = "Ungrouped"
+    }
+  ' "$source"
+}
+
+stop_existing_mpv() {
+  local pid=""
+  local command_name=""
+
+  if [ ! -f "$PID_FILE" ]; then
+    return
+  fi
+
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  rm -f "$PID_FILE"
+
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    return
+  fi
+
+  command_name="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+  case "$command_name" in
+    *mpv*)
+      kill "$pid" 2>/dev/null || true
+      sleep 0.2
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+      ;;
+  esac
+}
+
+play_url() {
+  local url="${1:-}"
+
+  [ -n "$url" ] || die "missing stream URL"
+  command -v "$MPV_BIN" >/dev/null 2>&1 || die "missing dependency: $MPV_BIN"
+
+  ensure_state_dir
+  stop_existing_mpv
+
+  # Run mpv detached so the finder stays interactive in the terminal.
+  nohup "$MPV_BIN" --no-border --force-window=yes --no-terminal $MPV_ARGS "$url" >"$LOG_FILE" 2>&1 </dev/null &
+  printf '%s\n' "$!" >"$PID_FILE"
+}
+
+browse_playlist() {
+  local playlist="${1:-}"
+  local self=""
+  local self_escaped=""
+  local bind_command=""
+
+  [ -n "$playlist" ] || die "missing playlist path"
+  ensure_deps
+
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  self_escaped="$(printf '%q' "$self")"
+  bind_command="enter:execute-silent($self_escaped play {2})"
+
+  build_entries "$playlist" | "$FZF_BIN" \
+    --delimiter=$'\t' \
+    --with-nth=1 \
+    --nth=1 \
+    --layout=reverse \
+    --height=100% \
+    --border \
+    --prompt='channel> ' \
+    --header='Type to search channels and groups. Press Enter to play. Press Ctrl-C or Esc to quit.' \
+    --preview='printf "%s\n" {2}' \
+    --preview-window='down,3,wrap' \
+    --bind "$bind_command"
+}
+
+list_entries() {
+  local playlist="${1:-}"
+
+  [ -n "$playlist" ] || die "missing playlist path"
+  build_entries "$playlist"
+}
+
+main() {
+  local command="${1:-}"
+
+  case "$command" in
+    "")
+      usage
+      exit 1
+      ;;
+    -h|--help)
+      usage
+      ;;
+    play)
+      shift
+      play_url "${1:-}"
+      ;;
+    list)
+      shift
+      list_entries "${1:-}"
+      ;;
+    *)
+      browse_playlist "$command"
+      ;;
+  esac
+}
+
+main "$@"
